@@ -353,41 +353,98 @@ def feature_scaling(df):
     return df_scaled
 
 def feature_engineering(df):
-    """特征工程：添加统计特征和交互特征"""
-    print("开始特征工程...")
+    """优化的特征工程：基于领域知识的智能特征构造"""
+    print("开始优化特征工程...")
     df_new = df.copy()
     
-    # 添加统计特征
-    df_new['temp_diff'] = df_new['air_temperature'] - df_new['process_temperature']
-    df_new['power'] = df_new['rotational_speed'] * df_new['torque'] / 9550  # 计算功率
+    # 核心物理特征（基于设备工作原理）
+    print("构造核心物理特征...")
     
-    # 添加移动平均特征
-    window_sizes = [3, 5]
-    for col in ['air_temperature', 'process_temperature', 'rotational_speed', 'torque']:
-        for window in window_sizes:
-            df_new[f'{col}_MA{window}'] = df_new[col].rolling(window=window).mean()
+    # 1. 功率相关特征（关键故障指标）
+    if all(col in df_new.columns for col in ['rotational_speed', 'torque']):
+        df_new['power'] = df_new['rotational_speed'] * df_new['torque'] / 9550  # 功率(kW)
+        df_new['power_density'] = df_new['power'] / (df_new['tool_wear'] + 1)  # 功率密度
+        df_new['torque_speed_ratio'] = df_new['torque'] / (df_new['rotational_speed'] + 1)
     
-    # 新增：趋势特征（一阶差分）
-    diff_cols = ['air_temperature', 'process_temperature', 'rotational_speed', 'torque', 'tool_wear']
-    for col in diff_cols:
+    # 2. 温度相关特征（热故障检测）
+    if all(col in df_new.columns for col in ['air_temperature', 'process_temperature']):
+        df_new['temp_diff'] = df_new['process_temperature'] - df_new['air_temperature']
+        df_new['temp_ratio'] = df_new['process_temperature'] / (df_new['air_temperature'] + 273.15)
+        df_new['thermal_stress'] = df_new['temp_diff'] * df_new['power'] if 'power' in df_new.columns else df_new['temp_diff']
+    
+    # 3. 工具磨损相关特征
+    if 'tool_wear' in df_new.columns:
+        df_new['wear_rate'] = df_new['tool_wear'].diff().fillna(0).clip(lower=0)  # 磨损速率
+        df_new['wear_power_interaction'] = df_new['tool_wear'] * df_new.get('power', 1)
+    
+    # 4. 关键趋势特征（仅选择最重要的）
+    critical_cols = ['power', 'temp_diff', 'tool_wear'] if 'power' in df_new.columns else ['temp_diff', 'tool_wear']
+    for col in critical_cols:
         if col in df_new.columns:
-            df_new[f'{col}_DIFF1'] = df_new[col].diff().fillna(0)
+            # 短期趋势（3点窗口）
+            df_new[f'{col}_trend3'] = df_new[col].rolling(window=3).apply(
+                lambda x: (x.iloc[-1] - x.iloc[0]) / 3 if len(x) == 3 else 0, raw=False
+            ).fillna(0)
+            
+            # 变异系数（稳定性指标）
+            df_new[f'{col}_cv3'] = (df_new[col].rolling(window=3).std() / 
+                                   (df_new[col].rolling(window=3).mean() + 1e-8)).fillna(0)
     
-    # 1️⃣ 频域特征
-    fft_vals = np.abs(rfft(df_new['vibration'].values)) if 'vibration' in df_new else []
-    if len(fft_vals):
-        df_new['fft_energy'] = np.sum(fft_vals ** 2)
-        freqs = rfftfreq(len(fft_vals), d=1)
-        df_new['spectral_centroid'] = np.sum(freqs * fft_vals) / np.sum(fft_vals)
-    # 2️⃣ 窗口统计
-    for col in ['air_temperature','process_temperature','rotational_speed','torque']:
-        df_new[f'{col}_STD3'] = df_new[col].rolling(window=3).std()
-        df_new[f'{col}_MAX5'] = df_new[col].rolling(window=5).max()
-        df_new[f'{col}_MIN5'] = df_new[col].rolling(window=5).min()
-    # 填充NaN值
-    df_new = df_new.fillna(method='bfill')
+    # 5. 异常检测特征（基于统计控制）
+    for col in ['rotational_speed', 'torque', 'temp_diff']:
+        if col in df_new.columns:
+            # 3-sigma异常标记
+            mean_val = df_new[col].mean()
+            std_val = df_new[col].std()
+            df_new[f'{col}_anomaly'] = ((df_new[col] - mean_val).abs() > 3 * std_val).astype(int)
     
-    print(f"特征工程后数据形状: {df_new.shape}")
+    # 6. 特征质量控制：移除低质量特征
+    print("执行特征质量控制...")
+    
+    # 移除常数特征
+    constant_cols = []
+    for col in df_new.columns:
+        if df_new[col].nunique() <= 1:
+            constant_cols.append(col)
+    
+    if constant_cols:
+        df_new = df_new.drop(columns=constant_cols)
+        print(f"移除常数特征: {constant_cols}")
+    
+    # 移除高度相关的冗余特征（相关系数>0.95）
+    numeric_cols = df_new.select_dtypes(include=[np.number]).columns
+    corr_matrix = df_new[numeric_cols].corr().abs()
+    
+    # 找到高相关特征对
+    high_corr_pairs = []
+    for i in range(len(corr_matrix.columns)):
+        for j in range(i+1, len(corr_matrix.columns)):
+            if corr_matrix.iloc[i, j] > 0.95:
+                high_corr_pairs.append((corr_matrix.columns[i], corr_matrix.columns[j]))
+    
+    # 移除冗余特征（保留原始特征，移除派生特征）
+    original_features = ['air_temperature', 'process_temperature', 'rotational_speed', 'torque', 'tool_wear']
+    to_remove = []
+    for feat1, feat2 in high_corr_pairs:
+        if feat1 in original_features and feat2 not in original_features:
+            to_remove.append(feat2)
+        elif feat2 in original_features and feat1 not in original_features:
+            to_remove.append(feat1)
+        elif feat1 not in original_features and feat2 not in original_features:
+            # 都是派生特征，移除名字较长的（通常是更复杂的）
+            to_remove.append(feat1 if len(feat1) > len(feat2) else feat2)
+    
+    to_remove = list(set(to_remove))
+    if to_remove:
+        df_new = df_new.drop(columns=to_remove)
+        print(f"移除高相关冗余特征: {to_remove}")
+    
+    # 填充NaN值（使用前向填充+后向填充）
+    df_new = df_new.fillna(method='ffill').fillna(method='bfill')
+    
+    print(f"优化特征工程完成: {df.shape[1]} -> {df_new.shape[1]} 特征")
+    print(f"新增特征: {[col for col in df_new.columns if col not in df.columns]}")
+    
     return df_new
 
 def dimension_reduction(df, n_components=0.95, num_components=None):
@@ -476,7 +533,10 @@ def dimension_reduction(df, n_components=0.95, num_components=None):
     return df_pca
 
 def main():
-    parser = argparse.ArgumentParser(description='异常值检测与差异化处理脚本')
+    parser = argparse.ArgumentParser(description='数据清洗与特征工程脚本')
+    parser.add_argument('--input', type=str, required=True, help='输入文件路径')
+    parser.add_argument('--output', type=str, required=True, help='输出文件路径')
+    parser.add_argument('--output_suffix', type=str, default='', help='输出文件后缀，用于区分不同实验版本')
     parser.add_argument('--z', type=float, default=3.0, help='Z-score 阈值，默认3.0')
     parser.add_argument('--iqr_k', type=float, default=1.5, help='IQR 系数，默认1.5')
     parser.add_argument('--lof_k', type=int, default=20, help='LOF 邻居数，默认20')
@@ -484,16 +544,34 @@ def main():
     parser.add_argument('--single_window', type=int, default=3, help='单点插值的前后窗口大小，默认3')
     parser.add_argument('--vote_rule', type=str, default='majority', choices=['any','majority','all'], help='多方法融合规则')
     parser.add_argument('--contamination', type=float, default=None, help='固定 contamination；若不提供则自动优化')
+    parser.add_argument('--enable_feature_engineering', action='store_true', help='是否启用特征工程，默认False（仅使用原始特征）')
     args = parser.parse_args()
 
-    input_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'outputs', '1_data_convert.csv')
-    output_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'outputs', '2_data_cleaned.csv')
+    # 处理输入输出路径
+    input_file = args.input
+    output_file = args.output
+    
+    # 确保输出目录存在
+    output_dir = os.path.dirname(output_file)
+    if output_dir and not os.path.exists(output_dir):
+        os.makedirs(output_dir)
+        print(f"创建输出目录: {output_dir}")
 
     print('参数设置:', vars(args))
+    print(f"输入文件: {input_file}")
+    print(f"输出文件: {output_file}")
 
     df = load_and_validate_data(input_file)
     df = encode_categorical(df)  # 先进行类别变量编码
-    df_engineered = feature_engineering(df)  # 启用特征工程
+    
+    # 根据参数决定是否启用特征工程
+    if args.enable_feature_engineering or args.output_suffix == 'with_fe':
+        print("✅ 启用优化特征工程")
+        df_engineered = feature_engineering(df)
+    else:
+        print("⚠️  跳过特征工程，使用原始特征")
+        df_engineered = df
+        
     df_clean = remove_outliers(
         df_engineered,
         z_thresh=args.z,
@@ -505,15 +583,37 @@ def main():
         contamination=args.contamination,
     )
     df_scaled = feature_scaling(df_clean)
-    # df_final = dimension_reduction(df_scaled, num_components=5)
 
-    # 确定需要保留的原始列
-    all_original_cols = ['time_stamp', 'udi', 'product_id', 'type', 'air_temperature', 'process_temperature', 'rotational_speed', 'torque', 'tool_wear', 'machine_failure', 'twf', 'hdf', 'pwf', 'osf', 'rnf']
-    existing_original_cols_in_clean = [col for col in all_original_cols if col in df_clean.columns]
-    df_merged = pd.concat([df_clean[existing_original_cols_in_clean].reset_index(drop=True)], axis=1)
-
-    df_merged.to_csv(output_file, index=False, header=True)
-    print(f"\n✅ 清洗后的数据已保存至: {output_file}")
+    # 保存最终数据
+    df_final = df_scaled.copy()
+    print(f"💾 保存清洗后的数据，共 {df_final.shape[1]} 列，{df_final.shape[0]} 行")
+    
+    # 检查输出文件是否存在，避免覆盖
+    if os.path.exists(output_file):
+        base, ext = os.path.splitext(output_file)
+        counter = 1
+        while os.path.exists(f"{base}_feat{counter}{ext}"):
+            counter += 1
+        output_file = f"{base}_feat{counter}{ext}"
+        print(f"⚠️  输出文件已存在，重命名为: {output_file}")
+    
+    df_final.to_csv(output_file, index=False)
+    print(f"✅ 数据清洗完成，结果保存至: {output_file}")
+    
+    # 打印特征统计信息
+    print(f"\n📊 最终数据统计:")
+    print(f"   - 样本数量: {df_final.shape[0]}")
+    print(f"   - 特征数量: {df_final.shape[1]}")
+    if 'Machine failure' in df_final.columns:
+        failure_rate = df_final['Machine failure'].mean()
+        print(f"   - 故障率: {failure_rate:.4f} ({failure_rate*100:.2f}%)")
+    
+    # 如果启用了特征工程，打印新增特征
+    if args.enable_feature_engineering or args.output_suffix == 'with_fe':
+        original_cols = set(df.columns)
+        new_cols = [col for col in df_final.columns if col not in original_cols]
+        if new_cols:
+            print(f"   - 新增特征: {new_cols}")
 
 if __name__ == "__main__":
     main()
